@@ -83,8 +83,14 @@ def wait_text(
     poll_interval: float = 0.35,
     tail: int = 40,
     min_len: int = 1,
+    expect_sent: str = "",
 ) -> dict[str, Any]:
-    """Wait until new UIA3 Text nodes appear and stop changing (settle), returning the new text."""
+    """Wait for new UIA3 text to settle without focusing the window.
+
+    Set expect_sent to wait for a new prompt echo and return reply text after it.
+    echo_confirmed is true when the echo is observed or none is requested.
+    reason is settled, timeout_waiting_sent, timeout_waiting_reply, or timeout_unsettled.
+    """
     return desktop.uia_worker.wait_text(
         handle=handle,
         query=query,
@@ -94,6 +100,7 @@ def wait_text(
         poll_interval=poll_interval,
         tail=tail,
         min_len=min_len,
+        expect_sent=expect_sent,
     )
 
 
@@ -129,8 +136,13 @@ def type_text(
     mode: str = "auto",
     press_enter: bool = False,
     restore_focus: bool = False,
+    paste_delay: float = 0.2,
 ) -> dict[str, Any]:
-    """Input text reliably using atomic clipboard paste (restores clipboard) or Unicode SendInput."""
+    """Type via clipboard paste or Unicode SendInput, optionally followed by Enter.
+
+    paste_delay is the number of seconds to wait after pasting before attempting
+    clipboard restoration. A concurrent clipboard copy is preserved.
+    """
     return desktop.type_text(
         text=text,
         handle=handle,
@@ -138,6 +150,7 @@ def type_text(
         mode=mode,
         press_enter=press_enter,
         restore_focus=restore_focus,
+        paste_delay=paste_delay,
     )
 
 
@@ -159,7 +172,15 @@ def run_sequence(
     query: str = "",
     restore_focus: bool = False,
 ) -> dict[str, Any]:
-    """Execute a batch of steps (launch, focus, minimize, close, hotkey, type_text, act_ui, inspect_ui, read_text, wait_text, wait)."""
+    """Validate every step upfront, then run the batch.
+
+    Operations: launch, focus, minimize, restore, maximize, close, hotkey,
+    type_text, act_ui, inspect_ui, read_text, wait_text, and wait.
+    With restore_focus, return borrowed focus before wait, wait_text, read_text,
+    or inspect_ui. A type_text step with press_enter hands its text to the next
+    wait_text on that window as expect_sent. Explicit expect_sent="" opts out.
+    Set require_settled on a wait_text step to fail the step and sequence if unsettled.
+    """
     return desktop.run_sequence(steps=steps, handle=handle, query=query, restore_focus=restore_focus)
 
 
@@ -175,7 +196,13 @@ def obsidian_notes(
     open_in_app: bool = False,
     limit: int = 30,
 ) -> dict[str, Any]:
-    """Fast-lane Obsidian vault actions (list_vaults, list, read, create, append, search) with zero popup."""
+    """List vaults, list, read, create, append, or search local Obsidian notes.
+
+    Exact paths take priority. Ambiguous note matches fail, and append only
+    uses exact paths or titles before creating a missing note. Search honors
+    folder and reports skipped files. Writes report written, and open_in_app
+    reports opened plus opened_uri or open_error.
+    """
     return obsidian.obsidian_notes(
         action=action,
         title=title,
@@ -189,5 +216,12 @@ def obsidian_notes(
     )
 
 
+def main() -> None:
+    try:
+        server.run(transport="stdio")
+    finally:
+        desktop.uia_worker.shutdown()
+
+
 if __name__ == "__main__":
-    server.run(transport="stdio")
+    main()

@@ -1,13 +1,23 @@
 [project]
 name = "win-pilot"
-version = "2.0.0"
-description = "Lightweight, high-speed Windows desktop automation & zero-popup Obsidian fast-lane MCP server."
+version = "2.1.0"
+description = "Lightweight, low-interference Windows desktop automation & zero-popup Obsidian fast-lane MCP server."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
+authors = [
+    { name = "redmorning7sun" }
+]
+keywords = ["windows", "mcp", "ui-automation", "uia3", "obsidian", "desktop-automation"]
 dependencies = [
     "mcp>=2.0.0",
     "comtypes>=1.4.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/redmorning7sun/win-pilot"
+Repository = "https://github.com/redmorning7sun/win-pilot"
+Issues = "https://github.com/redmorning7sun/win-pilot/issues"
 
 [build-system]
 requires = ["setuptools>=68.0"]

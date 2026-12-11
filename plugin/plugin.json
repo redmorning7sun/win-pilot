@@ -1,6 +1,6 @@
 {
   "name": "win-pilot",
-  "displayName": "Win Pilot",
-  "version": "2.0.0",
-  "description": "Fast, non-intrusive Windows desktop automation (UIA3 cached text reading, smart reply waiting, quiet WM_CLOSE, atomic clipboard paste, batch sequences) and zero-popup Obsidian vault fast-lane."
+  "displayName": "Win-Pilot (Windows 后台助手)",
+  "version": "2.1.0",
+  "description": "Fast, low-interference Windows desktop automation (UIA3 cached text reading, echo-aware reply waiting, early focus restore, quiet WM_CLOSE, atomic clipboard paste, validated batch sequences) and zero-popup Obsidian vault fast-lane."
 }
