@@ -32,17 +32,19 @@
 
 | 分类 | 工具名 | 核心能力 |
 | :--- | :--- | :--- |
-| **窗口管理** | `list_windows` | 列举可见或最小化顶层窗口（句柄、PID、进程名、标题、激活状态、窗口矩形） |
-| | `launch_app` | 按开始菜单名称（支持中文 UTF-8 解码）或可执行文件路径启动应用并等待就绪 |
+| **窗口管理** | `list_windows` | 列举可见或最小化顶层窗口（支持 `include_system=True` 或关键词定位任务栏、系统托盘溢出区） |
+| | `launch_app` | 支持短命令（`notepad`、`calc`、`services`）、URI 协议（`ms-settings:about`、`obsidian://`）、开始菜单名与 `.exe` 路径，支持自定义 `args` 与不最小化后台启动 |
 | | `manage_window` | 管理窗口状态：`close`（后台发 `WM_CLOSE`）、`focus`、`minimize`、`restore`、`maximize` |
-| **UIA3 读控** | `inspect_ui` | 后台获取紧凑版 UIA3 控件树，支持深度与节点数量控制 |
-| | `read_text` | 单次 COM 缓存批量抓取窗口内文本节点，不抢焦点 |
+| **UIA3 读控** | `inspect_ui` | 后台获取紧凑版 UIA3 控件树；支持 `skeleton=True` 轻量结构骨架概览 |
+| | `read_text` | 单次 COM 缓存批量读取窗口 `Text`、独立 `Document` 正文与 `Edit` 输入框（不混入浏览器容器正文，附 `sources` 标注；支持 Chromium `WM_GETOBJECT` 唤醒尝试） |
 | | `wait_text` | 轮询对比基线文本直到新回复停字稳定；支持 `expect_sent` 回显校验，返回 `settled`、`reason`、`echo_confirmed` |
 | | `act_ui` | 按 `name` / `automation_id` / `control_type` 精确操作控件（`invoke`、`set_value`、`read`、`focus`）并返回前后状态对比 |
-| **输入编排** | `type_text` | 自动或指定剪贴板粘贴（`paste`）与 Unicode `SendInput`（`unicode`），支持 `paste_delay` 与按序号保护的剪贴板还原 |
+| **输入编排** | `type_text` | 支持剪贴板粘贴（`paste`）、Unicode `SendInput`（`unicode`）与**无头 `ValuePattern` 直写（`uia`）**，支持 `replace=True` 覆盖、控件选择器、`paste_delay` 与剪贴板按序号保护还原 |
 | | `send_hotkey` | 通过 `SendInput` 发送单键或组合键（如 `ctrl+n`、`enter`、`alt+f4`） |
 | | `run_sequence` | 单次往返串联多步工作流；前置全量校验、自动传递基线与 `expect_sent`、进入后台等待前自动归还焦点 |
 | **知识库直连** | `obsidian_notes` | 本地 Vault 操作：`list_vaults`、`list`、`read`、`create`、`append`、`search`，支持精确匹配、原子写盘与 URI 跳转 |
+
+> 💡 所有工具严格保持 **11 个 MCP 工具** 的极简规模以节省模型上下文；任意工具失败时都会直接透出结构化 JSON 错误（`code`、`message` 与 `suggestion` 恢复建议）。
 
 ---
 
@@ -160,7 +162,7 @@ win-pilot/
 
 ## 验证与测试
 
-运行离线单元测试（基于 Python 标准库 `unittest`，50 项测试无需真实窗口副作用）：
+运行离线单元测试（基于 Python 标准库 `unittest`，无需真实窗口副作用）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v

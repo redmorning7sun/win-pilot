@@ -16,6 +16,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ])
         schemas = {tool.name: tool.input_schema for tool in tools}
         for name, required, defaults, new_param, param_type in (
+            ("list_windows", [], {"query": "", "include_minimized": True, "include_system": False}, "include_system", "boolean"),
+            ("launch_app", ["app"], {"wait_timeout": 8.0, "background": False, "args": ""}, "args", "string"),
+            ("inspect_ui", [], {"handle": 0, "query": "", "max_depth": 6, "max_nodes": 120, "interactive_only": True, "skeleton": False}, "skeleton", "boolean"),
             ("wait_text", [], {
                 "handle": 0, "query": "", "baseline": None, "timeout": 12.0, "settle_seconds": 0.8,
                 "poll_interval": 0.35, "tail": 40, "min_len": 1, "expect_sent": "",
@@ -23,7 +26,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             ("type_text", ["text"], {
                 "handle": 0, "query": "", "mode": "auto", "press_enter": False,
                 "restore_focus": False, "paste_delay": 0.2,
-            }, "paste_delay", "number"),
+                "replace": False, "name": "", "automation_id": "", "control_type": "",
+            }, "replace", "boolean"),
         ):
             with self.subTest(tool=name):
                 schema = schemas[name]
@@ -40,12 +44,74 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 handle=20, query="", baseline=None, timeout=12.0, settle_seconds=0.8,
                 poll_interval=0.35, tail=40, min_len=1, expect_sent="prompt",
             )
-        with patch.object(entrypoint.desktop, "type_text", return_value={"mode_used": "paste"}) as send:
-            self.assertEqual(entrypoint.type_text("prompt", mode="paste", paste_delay=0.4), {"mode_used": "paste"})
-            send.assert_called_once_with(
-                text="prompt", handle=0, query="", mode="paste", press_enter=False,
-                restore_focus=False, paste_delay=0.4,
+        with patch.object(entrypoint.desktop, "type_text", return_value={"mode_used": "uia"}) as send:
+            self.assertEqual(
+                entrypoint.type_text("prompt", mode="uia", paste_delay=0.4, replace=True, name="Box"),
+                {"mode_used": "uia"},
             )
+            send.assert_called_once_with(
+                text="prompt", handle=0, query="", mode="uia", press_enter=False,
+                restore_focus=False, paste_delay=0.4, replace=True, name="Box",
+                automation_id="", control_type="",
+            )
+        with patch.object(entrypoint.desktop, "launch_app", return_value={"launched": "demo"}) as launch:
+            entrypoint.launch_app("demo.exe", background=True, args="--force-renderer-accessibility")
+            launch.assert_called_once_with(
+                app="demo.exe", wait_timeout=8.0, background=True, args="--force-renderer-accessibility",
+            )
+        with patch.object(entrypoint.desktop, "list_windows", return_value=[]) as lw:
+            entrypoint.list_windows(include_system=True)
+            lw.assert_called_once_with(query="", include_minimized=True, include_system=True)
+        with patch.object(entrypoint.desktop.uia_worker, "inspect_ui", return_value={"tree": ""}) as insp:
+            entrypoint.inspect_ui(handle=5, skeleton=True)
+            insp.assert_called_once_with(
+                handle=5, query="", max_depth=6, max_nodes=120, interactive_only=True, skeleton=True,
+            )
+
+    async def test_tool_errors_preserve_structured_code_message_and_suggestion(self):
+        import subprocess
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        err = entrypoint.desktop.CodedRuntimeError("APP_NOT_FOUND", "No app matched.", "Try full path.")
+        with patch.object(entrypoint.desktop, "launch_app", side_effect=err):
+            with self.assertRaises(ToolError) as ctx:
+                await entrypoint.server.call_tool("launch_app", {"app": "missing"})
+        payload = json.loads(str(ctx.exception).split(": ", 1)[1])
+        self.assertEqual(payload, {"code": "APP_NOT_FOUND", "message": "No app matched.", "suggestion": "Try full path."})
+
+        with patch.object(entrypoint.obsidian, "obsidian_notes", side_effect=RuntimeError("No note matched 'x'")):
+            with self.assertRaises(ToolError) as ctx2:
+                await entrypoint.server.call_tool("obsidian_notes", {"action": "read", "title": "x"})
+        payload2 = json.loads(str(ctx2.exception).split(": ", 1)[1])
+        self.assertEqual(payload2["code"], "NOTE_NOT_FOUND")
+        self.assertIn("suggestion", payload2)
+
+        with patch.object(
+            entrypoint.obsidian, "obsidian_notes",
+            side_effect=entrypoint.obsidian.AmbiguousNoteError("Ambiguous note 'dup'."),
+        ):
+            with self.assertRaises(ToolError) as ctx3:
+                await entrypoint.server.call_tool("obsidian_notes", {"action": "read", "title": "dup"})
+        payload3 = json.loads(str(ctx3.exception).split(": ", 1)[1])
+        self.assertEqual(payload3["code"], "AMBIGUOUS_MATCH")
+
+        with patch.object(
+            entrypoint.desktop, "launch_app",
+            side_effect=subprocess.TimeoutExpired(["powershell.exe"], 10),
+        ):
+            with self.assertRaises(ToolError) as ctx4:
+                await entrypoint.server.call_tool("launch_app", {"app": "slow"})
+        payload4 = json.loads(str(ctx4.exception).split(": ", 1)[1])
+        self.assertEqual(payload4["code"], "TIMEOUT")
+
+        with patch.object(
+            entrypoint.obsidian, "obsidian_notes",
+            side_effect=json.JSONDecodeError("bad", "{", 1),
+        ):
+            with self.assertRaises(ToolError) as ctx5:
+                await entrypoint.server.call_tool("obsidian_notes", {"action": "list_vaults"})
+        payload5 = json.loads(str(ctx5.exception).split(": ", 1)[1])
+        self.assertEqual(payload5["code"], "TOOL_FAILED")
 
     async def test_obsidian_tool_round_trips_note_using_temporary_config(self):
         root = Path(self.enterContext(TemporaryDirectory()))

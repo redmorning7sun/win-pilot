@@ -115,7 +115,7 @@ def check_mcp() -> None:
             send("initialize", request_id=1, params={
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "win-pilot-verify", "version": "2.0.0"},
+                "clientInfo": {"name": "win-pilot-verify", "version": "2.2.0"},
             })
             init = receive(1)
             handshake_ms = (time.perf_counter() - start) * 1000
@@ -130,8 +130,12 @@ def check_mcp() -> None:
                 raise RuntimeError(f"Expected tools {sorted(EXPECTED_TOOLS)}, received {sorted(names)}.")
             schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
             for tool, parameter, schema_type, default in (
+                ("list_windows", "include_system", "boolean", False),
+                ("launch_app", "args", "string", ""),
+                ("inspect_ui", "skeleton", "boolean", False),
                 ("wait_text", "expect_sent", "string", ""),
                 ("type_text", "paste_delay", "number", 0.2),
+                ("type_text", "replace", "boolean", False),
             ):
                 schema = schemas[tool]
                 prop = schema.get("properties", {}).get(parameter, {})

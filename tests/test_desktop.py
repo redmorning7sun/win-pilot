@@ -144,6 +144,8 @@ class InputTests(unittest.TestCase):
             (desktop.type_text, {"text": "x", "handle": -1}, "handle"),
             (desktop.type_text, {"text": "x", "paste_delay": float("nan")}, "paste_delay"),
             (desktop.type_text, {"text": "x", "paste_delay": -0.1}, "paste_delay"),
+            (desktop.type_text, {"text": "x", "replace": "yes"}, "replace"),
+            (desktop.type_text, {"text": "x", "name": 123}, "name"),
             (desktop.send_hotkey, {"keys": "ctrl+invalid"}, "Unsupported key"),
             (desktop.send_hotkey, {"keys": "enter", "handle": True}, "handle"),
         ]
@@ -234,6 +236,39 @@ class InputTests(unittest.TestCase):
                 if backup is not None:
                     self.assertTrue(result["clipboard_restored"])
                     write.assert_called_with(desktop._clipboard_bytes(backup))
+
+    def test_replace_sends_ctrl_a_and_uia_mode_stays_headless(self):
+        self.user32.SendInput.side_effect = lambda count, *_: count
+        result = desktop.type_text("fresh", handle=20, mode="unicode", replace=True)
+        self.assertTrue(result["replace"])
+        self.assertEqual(self.user32.SendInput.call_count, 2)
+        clear_count, clear_inputs, _ = self.user32.SendInput.call_args_list[0].args
+        self.assertEqual(clear_count, 4)
+        self.assertEqual([clear_inputs[i].ki.wVk for i in range(4)], [0x11, ord("A"), ord("A"), 0x11])
+
+        self.focus.reset_mock()
+        self.user32.SendInput.reset_mock()
+        with patch.object(
+            desktop.uia_worker,
+            "set_text_value",
+            return_value={
+                "action": "set_value",
+                "handle": 20,
+                "title_before": "Editor",
+                "title_after": "Editor",
+                "control": {"type": "Document", "name": "文本编辑器", "id": ""},
+                "changed": True,
+            },
+        ) as set_val:
+            res_uia = desktop.type_text("headless", handle=20, mode="uia")
+        set_val.assert_called_once_with(
+            handle=20, query="", text="headless", name="", automation_id="", control_type="", focus_after=False,
+        )
+        self.focus.assert_not_called()
+        self.user32.SendInput.assert_not_called()
+        self.assertEqual(res_uia["mode_used"], "uia")
+        self.assertTrue(res_uia["headless"])
+        self.assertIsNone(res_uia["clipboard_restored"])
 
 
 class RunSequenceTests(unittest.TestCase):
@@ -455,9 +490,9 @@ class RunSequenceTests(unittest.TestCase):
 
 
 class LaunchAppTests(unittest.TestCase):
-    def test_start_menu_ignores_unrelated_popup(self):
-        popup = {"handle": 11, "title": "Reminder", "process": "Calendar"}
-        chat = {"handle": 20, "title": "Team Chat", "process": "Client"}
+    def test_start_menu_ignores_unrelated_popup_and_background_returns_focus_without_minimizing(self):
+        popup = {"handle": 11, "title": "Reminder", "process": "Calendar", "active": True, "minimized": False}
+        chat = {"handle": 20, "title": "Team Chat", "process": "Client", "active": True, "minimized": False}
         app = {"Name": "Team Chat", "AppID": "Chat!App"}
         for before, later, expected in (([], [popup], None), ([], [popup, chat], chat),
                                         ([chat], [chat, popup], chat)):
@@ -465,21 +500,49 @@ class LaunchAppTests(unittest.TestCase):
             with (
                 self.subTest(before=before, later=later),
                 patch.object(desktop.os.path, "exists", return_value=False),
+                patch.object(desktop, "_resolve_executable", return_value=None),
                 patch.object(desktop, "list_windows", side_effect=lambda: snapshots.pop(0) if snapshots else later),
                 patch.object(desktop, "time", FakeClock()) as clock,
                 patch.object(desktop.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(app))),
                 patch.object(desktop.subprocess, "Popen"),
                 patch.object(desktop, "user32") as api,
+                patch.object(desktop, "_force_foreground", return_value=True) as restore_fg,
             ):
+                api.GetForegroundWindow.return_value = 99
+                api.IsWindow.return_value = True
+                api.IsIconic.return_value = False
                 result = desktop.launch_app("Chat", wait_timeout=1, background=True)
-                self.assertEqual(result["window"], expected)
+                api.ShowWindow.assert_not_called()
                 if expected is None:
-                    api.ShowWindow.assert_not_called()
+                    self.assertIsNone(result["window"])
+                    restore_fg.assert_not_called()
                     self.assertGreaterEqual(clock.now, 1)
                 else:
-                    api.ShowWindow.assert_called_once_with(chat["handle"], desktop.SW_MINIMIZE)
+                    self.assertEqual(result["window"]["handle"], chat["handle"])
+                    self.assertFalse(result["window"]["active"])
+                    self.assertFalse(result["window"]["minimized"])
+                    self.assertTrue(result["focus_returned"])
+                    restore_fg.assert_called_once_with(99)
                     if before:
                         self.assertGreaterEqual(clock.now, 0.5)
+
+        # If the user actively switched to a third window during launch, do not hijack focus back.
+        with (
+            patch.object(desktop.os.path, "exists", return_value=False),
+            patch.object(desktop, "_resolve_executable", return_value=None),
+            patch.object(desktop, "list_windows", side_effect=[[], [chat]]),
+            patch.object(desktop, "time", FakeClock()),
+            patch.object(desktop.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(app))),
+            patch.object(desktop.subprocess, "Popen"),
+            patch.object(desktop, "user32") as api,
+            patch.object(desktop, "_force_foreground", return_value=True) as restore_fg,
+        ):
+            api.GetForegroundWindow.side_effect = [99, 30]
+            api.IsWindow.return_value = True
+            api.IsIconic.return_value = False
+            res_third = desktop.launch_app("Chat", wait_timeout=1, background=True)
+            self.assertFalse(res_third["focus_returned"])
+            restore_fg.assert_not_called()
 
     def test_start_menu_queries_and_launches_chinese_app_using_utf8(self):
         app = "计算器"
@@ -491,6 +554,7 @@ class LaunchAppTests(unittest.TestCase):
 
         with (
             patch.object(desktop.os.path, "exists", return_value=False),
+            patch.object(desktop, "_resolve_executable", return_value=None),
             patch.object(desktop, "list_windows", side_effect=[[], [window]]),
             patch.object(desktop, "time", FakeClock()),
             patch.object(desktop.subprocess, "run", side_effect=run) as run_ps,
@@ -504,6 +568,215 @@ class LaunchAppTests(unittest.TestCase):
             ["explorer.exe", "shell:AppsFolder\\Calculator!App"],
             close_fds=True, creationflags=desktop.subprocess.CREATE_NO_WINDOW,
         )
+
+    def test_launch_short_command_with_args_uri_scheme_msc_and_stub(self):
+        win_np = {"handle": 31, "pid": 777, "process": "Notepad", "title": "无标题 - Notepad", "active": False, "minimized": False}
+        with (
+            patch.object(desktop.os.path, "exists", return_value=False),
+            patch.object(desktop.shutil, "which", side_effect=lambda name: r"C:\Windows\System32\notepad.exe" if name == "notepad" else None),
+            patch.object(desktop, "list_windows", side_effect=[[], [win_np]]),
+            patch.object(desktop, "time", FakeClock()),
+            patch.object(desktop.subprocess, "Popen", return_value=SimpleNamespace(pid=777)) as popen,
+        ):
+            res = desktop.launch_app("notepad", background=True, args='--user-data-dir="C:\\My Dir" --flag \'val 1\'')
+        self.assertEqual(res["launched"], "notepad")
+        self.assertEqual(res["window"]["handle"], 31)
+        self.assertEqual(popen.call_args.args[0], [r"C:\Windows\System32\notepad.exe", r"--user-data-dir=C:\My Dir", "--flag", "val 1"])
+        self.assertEqual(popen.call_args.kwargs["startupinfo"].wShowWindow, desktop.SW_SHOWNOACTIVATE)
+
+        # URI schemes both without (ms-settings:) and with slashes (obsidian://)
+        win_cfg = {"handle": 42, "pid": 888, "process": "ApplicationFrameHost", "title": "设置", "active": True, "minimized": False}
+        win_obs = {"handle": 43, "pid": 889, "process": "Obsidian", "title": "Vault - Obsidian", "active": True, "minimized": False}
+        for uri, win in (("ms-settings:about", win_cfg), ("obsidian://open?vault=Notes", win_obs)):
+            with (
+                self.subTest(uri=uri),
+                patch.object(desktop.os.path, "exists", return_value=False),
+                patch.object(desktop.os, "startfile", create=True) as startfile,
+                patch.object(desktop, "list_windows", side_effect=[[], [win]]),
+                patch.object(desktop, "time", FakeClock()),
+            ):
+                res_uri = desktop.launch_app(uri)
+            startfile.assert_called_once_with(uri)
+            self.assertEqual(res_uri["window"], win)
+
+        # .msc files open via ShellExecute (os.startfile) instead of Popen WinError 193
+        win_mmc = {"handle": 44, "pid": 890, "process": "mmc", "title": "服务", "active": True, "minimized": False}
+        with (
+            patch.object(desktop.os.path, "exists", return_value=False),
+            patch.object(desktop, "_resolve_executable", return_value=r"C:\Windows\System32\services.msc"),
+            patch.object(desktop.os, "startfile", create=True) as startfile,
+            patch.object(desktop.subprocess, "Popen") as popen,
+            patch.object(desktop, "list_windows", side_effect=[[], [win_mmc]]),
+            patch.object(desktop, "time", FakeClock()),
+        ):
+            res_msc = desktop.launch_app("services")
+        startfile.assert_called_once_with(r"C:\Windows\System32\services.msc")
+        popen.assert_not_called()
+        self.assertEqual(res_msc["launched"], "services")
+
+        # Win11 stub process (calc.exe -> CalculatorApp) matches new window via _EXE_WINDOW_HINTS
+        win_calc = {"handle": 45, "pid": 999, "process": "CalculatorApp", "title": "计算器", "active": True, "minimized": False}
+        with (
+            patch.object(desktop.os.path, "exists", return_value=False),
+            patch.object(desktop, "_resolve_executable", return_value=r"C:\Windows\System32\calc.exe"),
+            patch.object(desktop.subprocess, "Popen", return_value=SimpleNamespace(pid=111)),
+            patch.object(desktop, "list_windows", side_effect=[[], [win_calc]]),
+            patch.object(desktop, "time", FakeClock()),
+        ):
+            res_calc = desktop.launch_app("calc")
+        self.assertEqual(res_calc["window"], win_calc)
+
+        with (
+            patch.object(desktop.os.path, "exists", return_value=False),
+            patch.object(desktop, "_resolve_executable", return_value=None),
+            patch.object(desktop, "list_windows", return_value=[]),
+            patch.object(desktop.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="[]")),
+        ):
+            with self.assertRaises(desktop.CodedRuntimeError) as ctx:
+                desktop.launch_app("totally-missing-app")
+        self.assertEqual(ctx.exception.code, "APP_NOT_FOUND")
+
+
+class ReadTextAndSurfaceTests(unittest.TestCase):
+    def test_collect_texts_includes_standalone_document_and_excludes_container_and_wait_polling(self):
+        worker = desktop.UiaWorker()
+        self.addCleanup(worker.shutdown)
+
+        class FakeEl:
+            def __init__(self, ctype, name, val=None, text_range=None, children=None):
+                self.CachedControlType = ctype
+                self.CachedName = name
+                self.CurrentControlType = ctype
+                self._val = val
+                self._text_range = text_range
+                self.children = children or []
+
+            def GetCachedPropertyValue(self, prop_id):
+                return self._val if prop_id == desktop.UIA_VALUE_VALUE_PROPERTY_ID else None
+
+            def GetCurrentPattern(self, pat_id):
+                if pat_id == desktop.UIA_TEXT_PATTERN_ID and self._text_range is not None:
+                    return SimpleNamespace(
+                        QueryInterface=lambda _: SimpleNamespace(
+                            DocumentRange=SimpleNamespace(GetText=lambda _limit: self._text_range)
+                        )
+                    )
+                return None
+
+        # Browser container Document holds child Text nodes and URL ValueValue -> must NOT duplicate into texts
+        child_msg = FakeEl(desktop.UIA_TEXT_CONTROL_TYPE_ID, "assistant reply")
+        container_doc = FakeEl(desktop.UIA_DOCUMENT_CONTROL_TYPE_ID, "RootWebArea", val="https://chat.example", text_range="prompt assistant reply", children=[child_msg])
+        items = [
+            FakeEl(desktop.UIA_DOCUMENT_CONTROL_TYPE_ID, "文本编辑器", val="line1\r\nline2"),
+            container_doc,
+            child_msg,
+            FakeEl(desktop.UIA_TEXT_CONTROL_TYPE_ID, "状态栏"),
+            FakeEl(desktop.UIA_EDIT_CONTROL_TYPE_ID, "地址栏", val="", text_range="example.com"),
+        ]
+        fake_arr = SimpleNamespace(Length=len(items), GetElement=lambda idx: items[idx])
+        fake_root = SimpleNamespace(FindAllBuildCache=lambda *_: fake_arr)
+        fake_uia = Mock()
+        fake_uia.ElementFromHandle.return_value = fake_root
+        fake_walker = SimpleNamespace(
+            GetFirstChildElement=lambda el: el.children[0] if getattr(el, "children", None) else None,
+            GetNextSiblingElement=lambda el: None,
+        )
+        with (
+            patch.object(worker, "_ensure_ready"),
+            patch.object(worker, "_uia", fake_uia),
+            patch.object(worker, "_walker", fake_walker),
+            patch.object(worker, "_uia_mod", Mock()),
+            patch.object(desktop, "resolve_window", return_value={"handle": 55, "title": "Notepad"}),
+        ):
+            res = worker.read_text(handle=55)
+            self.assertEqual(res["texts"], ["line1\nline2", "assistant reply", "状态栏", "example.com"])
+            self.assertEqual(
+                res["sources"],
+                [
+                    {"type": "Document", "name": "文本编辑器", "text": "line1\nline2"},
+                    {"type": "Edit", "name": "地址栏", "text": "example.com"},
+                ],
+            )
+            self.assertEqual(worker._last_sources, {})
+            self.assertFalse(worker._collect_inputs_mode)
+
+            # Sample mode (used by wait_text) queries Text only, leaving _last_sources untouched.
+            fake_uia.CreatePropertyCondition.reset_mock()
+            fake_uia.CreateOrCondition.reset_mock()
+            worker._sample_texts_impl(55, 1)
+            self.assertEqual(fake_uia.CreatePropertyCondition.call_count, 1)
+            fake_uia.CreateOrCondition.assert_not_called()
+            self.assertEqual(worker._last_sources, {})
+
+    def test_chromium_empty_read_wakes_and_adds_hint(self):
+        worker = desktop.UiaWorker()
+        self.addCleanup(worker.shutdown)
+        with (
+            patch.object(desktop, "resolve_window", return_value={"handle": 77, "title": "ChatGPT"}),
+            patch.object(worker, "_collect_texts", return_value=[]),
+            patch.object(desktop, "_get_window_class", return_value="Chrome_WidgetWin_1"),
+            patch.object(desktop, "time", FakeClock()),
+            patch.object(desktop, "user32") as api,
+        ):
+            api.FindWindowExW.return_value = 0
+            api.SendMessageTimeoutW.return_value = 0
+            res = worker.read_text(handle=77)
+        api.SendMessageTimeoutW.assert_called_once()
+        self.assertEqual(res["count"], 0)
+        self.assertIn("--force-renderer-accessibility", res["hint"])
+
+    def test_inspect_ui_skeleton_and_system_surface_resolution(self):
+        worker = desktop.UiaWorker()
+        self.addCleanup(worker.shutdown)
+        leaf = {"type": "MenuItem", "name": "Leaf", "id": "", "enabled": True, "rect": [0, 0, 10, 10]}
+        child_pane = {"type": "Pane", "name": "Body", "id": "body", "enabled": True, "rect": [0, 0, 100, 100], "children": [leaf]}
+        root = {"type": "Window", "name": "App", "id": "", "enabled": True, "rect": [0, 0, 200, 200], "children": [child_pane]}
+        fake_walker = SimpleNamespace(
+            GetFirstChildElement=lambda el: el.get("children", [None])[0] if el.get("children") else None,
+            GetNextSiblingElement=lambda el: None,
+        )
+        fake_uia = Mock()
+        fake_uia.ElementFromHandle.return_value = root
+        with (
+            patch.object(worker, "_ensure_ready"),
+            patch.object(worker, "_uia", fake_uia),
+            patch.object(worker, "_walker", fake_walker),
+            patch.object(worker, "_node_info", side_effect=lambda el: {k: v for k, v in el.items() if k != "children"}),
+            patch.object(desktop, "resolve_window", return_value={"handle": 66, "title": "App"}),
+        ):
+            res = worker.inspect_ui(handle=66, max_depth=1, skeleton=True)
+        self.assertTrue(res["skeleton"])
+        self.assertIn("[..]", res["tree"])
+        self.assertNotIn("Leaf", res["tree"])
+
+        # run_sequence inspect_ui(skeleton=True) defaults max_depth to 2 rather than 5
+        with patch.object(desktop, "resolve_window", return_value={"handle": 66, "title": "App"}), patch.object(
+            desktop, "uia_worker", new=Mock(spec=desktop.UiaWorker)
+        ) as mock_uia:
+            mock_uia.inspect_ui.return_value = {"handle": 66, "tree": ""}
+            desktop.run_sequence([{"op": "inspect_ui", "skeleton": True}], handle=66)
+        self.assertEqual(mock_uia.inspect_ui.call_args.kwargs["max_depth"], 2)
+
+        for cls_name, expected_surface, kw in (
+            ("Shell_TrayWnd", "taskbar", {"query": "taskbar"}),
+            ("TopLevelWindowForOverflowXamlIsland", "system_tray", {"include_system": True}),
+        ):
+            with self.subTest(cls_name=cls_name), patch.object(desktop, "user32") as api, patch.object(
+                desktop, "_is_cloaked", return_value=False
+            ), patch.object(desktop, "_get_process_name", return_value="explorer"):
+                def fake_enum(cb, lparam):
+                    cb(999, 0)
+                    return True
+
+                api.EnumWindows.side_effect = fake_enum
+                api.IsWindowVisible.return_value = True
+                api.IsIconic.return_value = False
+                api.GetWindowTextLengthW.return_value = 0
+                api.GetClassNameW.side_effect = lambda h, buf, n, c=cls_name: (setattr(buf, "value", c) or len(c))
+                api.GetForegroundWindow.return_value = 0
+                wins = desktop.list_windows(**kw)
+            self.assertEqual(len(wins), 1)
+            self.assertEqual(wins[0]["surface"], expected_surface)
 
 
 class UiaActionTests(unittest.TestCase):

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import functools
+import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -10,6 +13,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 import desktop
 import obsidian
@@ -21,59 +25,128 @@ server = MCPServer(
         "Prefer obsidian_notes for Obsidian reading/writing without popups, "
         "manage_window(action='close') for quiet WM_CLOSE, "
         "inspect_ui / act_ui / read_text / wait_text for non-intrusive UIA3 control and reading, "
+        "type_text(mode='uia') for headless ValuePattern edits, "
         "and run_sequence to batch multi-step GUI workflows."
     ),
 )
 
 
-@server.tool()
-def list_windows(query: str = "", include_minimized: bool = True) -> list[dict[str, Any]]:
-    """List open desktop windows with handle, pid, process, title, active state, and bounds."""
-    return desktop.list_windows(query=query, include_minimized=include_minimized)
+def _classify_error(exc: Exception) -> tuple[str, str, str]:
+    code = getattr(exc, "code", None)
+    suggestion = getattr(exc, "suggestion", "")
+    message = str(exc) or type(exc).__name__
+    if code:
+        return code, message, suggestion
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "TIMEOUT", message, "Increase timeout or narrow scope."
+    if isinstance(exc, obsidian.AmbiguousNoteError):
+        return "AMBIGUOUS_MATCH", message, "Provide a relative folder/path or exact note title."
+    low = message.lower()
+    if "obsidian config not found" in low or "no existing obsidian vaults" in low or "no obsidian vault matched" in low:
+        return "VAULT_NOT_FOUND", message, "Verify Obsidian vault exists in obsidian.json or specify exact vault name/path."
+    if "no note matched" in low or isinstance(exc, obsidian.NoteNotFoundError):
+        return "NOTE_NOT_FOUND", message, "Use obsidian_notes(action='list') or search to inspect note paths."
+    if "ambiguous" in low:
+        return "AMBIGUOUS_MATCH", message, "Provide a relative folder/path or exact vault ID."
+    if "already exists" in low:
+        return "NOTE_EXISTS", message, "Pass overwrite=True or use action='append'."
+    if "modified concurrently" in low:
+        return "CONCURRENT_MODIFICATION", message, "Re-read the note and retry append."
+    if isinstance(exc, ValueError) and not isinstance(exc, (json.JSONDecodeError, UnicodeError)):
+        return "INVALID_ARGUMENT", message, "Check the tool arguments and types."
+    return "TOOL_FAILED", message, ""
 
 
-@server.tool()
-def launch_app(app: str, wait_timeout: float = 8.0, background: bool = False) -> dict[str, Any]:
-    """Start an app by Start Menu display name or file path and wait for its window."""
-    return desktop.launch_app(app=app, wait_timeout=wait_timeout, background=background)
+def _pilot_tool(fn):
+    @functools.wraps(fn)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as exc:
+            code, message, suggestion = _classify_error(exc)
+            payload: dict[str, str] = {"code": code, "message": message}
+            if suggestion:
+                payload["suggestion"] = suggestion
+            raise ToolError(json.dumps(payload, ensure_ascii=False)) from exc
+
+    server.add_tool(wrapped, name=fn.__name__, description=fn.__doc__)
+    return fn
 
 
-@server.tool()
+@_pilot_tool
+def list_windows(
+    query: str = "",
+    include_minimized: bool = True,
+    include_system: bool = False,
+) -> list[dict[str, Any]]:
+    """List open desktop windows (and optional taskbar/tray system surfaces with include_system=True)."""
+    return desktop.list_windows(
+        query=query,
+        include_minimized=include_minimized,
+        include_system=include_system,
+    )
+
+
+@_pilot_tool
+def launch_app(
+    app: str,
+    wait_timeout: float = 8.0,
+    background: bool = False,
+    args: str = "",
+) -> dict[str, Any]:
+    """Start an app by short command, URI scheme (e.g. ms-settings:about), Start Menu name, or path.
+
+    With background=True, keeps the window un-minimized behind the active window and returns focus.
+    Pass optional args (e.g. '--force-renderer-accessibility') when launching an executable.
+    """
+    return desktop.launch_app(
+        app=app,
+        wait_timeout=wait_timeout,
+        background=background,
+        args=args,
+    )
+
+
+@_pilot_tool
 def manage_window(action: str, handle: int = 0, query: str = "") -> dict[str, Any]:
     """Manage a window quietly: action in {close, focus, minimize, restore, maximize}."""
     return desktop.manage_window(action=action, handle=handle, query=query)
 
 
-@server.tool()
+@_pilot_tool
 def inspect_ui(
     handle: int = 0,
     query: str = "",
     max_depth: int = 6,
     max_nodes: int = 120,
     interactive_only: bool = True,
+    skeleton: bool = False,
 ) -> dict[str, Any]:
-    """Inspect a window's compact UIA3 control tree without bringing it to the foreground."""
+    """Inspect a window's compact UIA3 tree (use skeleton=True for a shallow structural overview)."""
     return desktop.uia_worker.inspect_ui(
         handle=handle,
         query=query,
         max_depth=max_depth,
         max_nodes=max_nodes,
         interactive_only=interactive_only,
+        skeleton=skeleton,
     )
 
 
-@server.tool()
+@_pilot_tool
 def read_text(
     handle: int = 0,
     query: str = "",
     tail: int = 40,
     min_len: int = 1,
 ) -> dict[str, Any]:
-    """Read UIA3 Text node contents in a single cached COM call without focusing the window."""
+    """Read UIA3 Text, Document, and Edit contents in a single cached COM call without focusing."""
     return desktop.uia_worker.read_text(handle=handle, query=query, tail=tail, min_len=min_len)
 
 
-@server.tool()
+@_pilot_tool
 def wait_text(
     handle: int = 0,
     query: str = "",
@@ -104,7 +177,7 @@ def wait_text(
     )
 
 
-@server.tool()
+@_pilot_tool
 def act_ui(
     action: str,
     handle: int = 0,
@@ -128,7 +201,7 @@ def act_ui(
     )
 
 
-@server.tool()
+@_pilot_tool
 def type_text(
     text: str,
     handle: int = 0,
@@ -137,11 +210,16 @@ def type_text(
     press_enter: bool = False,
     restore_focus: bool = False,
     paste_delay: float = 0.2,
+    replace: bool = False,
+    name: str = "",
+    automation_id: str = "",
+    control_type: str = "",
 ) -> dict[str, Any]:
-    """Type via clipboard paste or Unicode SendInput, optionally followed by Enter.
+    """Type via clipboard paste, Unicode SendInput, or headless UIA3 ValuePattern (mode='uia').
 
-    paste_delay is the number of seconds to wait after pasting before attempting
-    clipboard restoration. A concurrent clipboard copy is preserved.
+    With mode='uia' (or when name/automation_id/control_type is set under mode='auto'),
+    writes directly via UIA ValuePattern without stealing focus or touching the clipboard.
+    With replace=True in paste/unicode mode, sends Ctrl+A before typing/pasting.
     """
     return desktop.type_text(
         text=text,
@@ -151,10 +229,14 @@ def type_text(
         press_enter=press_enter,
         restore_focus=restore_focus,
         paste_delay=paste_delay,
+        replace=replace,
+        name=name,
+        automation_id=automation_id,
+        control_type=control_type,
     )
 
 
-@server.tool()
+@_pilot_tool
 def send_hotkey(
     keys: str,
     handle: int = 0,
@@ -165,7 +247,7 @@ def send_hotkey(
     return desktop.send_hotkey(keys=keys, handle=handle, query=query, restore_focus=restore_focus)
 
 
-@server.tool()
+@_pilot_tool
 def run_sequence(
     steps: list[dict[str, Any]],
     handle: int = 0,
@@ -184,7 +266,7 @@ def run_sequence(
     return desktop.run_sequence(steps=steps, handle=handle, query=query, restore_focus=restore_focus)
 
 
-@server.tool()
+@_pilot_tool
 def obsidian_notes(
     action: str,
     title: str = "",
@@ -196,13 +278,7 @@ def obsidian_notes(
     open_in_app: bool = False,
     limit: int = 30,
 ) -> dict[str, Any]:
-    """List vaults, list, read, create, append, or search local Obsidian notes.
-
-    Exact paths take priority. Ambiguous note matches fail, and append only
-    uses exact paths or titles before creating a missing note. Search honors
-    folder and reports skipped files. Writes report written, and open_in_app
-    reports opened plus opened_uri or open_error.
-    """
+    """List vaults, list, read, create, append, or search local Obsidian notes."""
     return obsidian.obsidian_notes(
         action=action,
         title=title,

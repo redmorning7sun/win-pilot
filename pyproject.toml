@@ -1,6 +1,6 @@
 [project]
 name = "win-pilot"
-version = "2.1.0"
+version = "2.2.0"
 description = "Lightweight, low-interference Windows desktop automation & zero-popup Obsidian fast-lane MCP server."
 readme = "README.md"
 license = { file = "LICENSE" }
